@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Automated tests for agent board Phase 1/1.5 (spec items 1-8 + channels).
+
+Run:  cd ~/workspace/agent-board && python3 -m unittest discover -s tests -v
+Uses a temp DB and an ephemeral localhost port. No external communication.
+"""
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import server as srv  # noqa: E402
+
+
+class Client:
+    def __init__(self, port, api_key=None):
+        self.port = port
+        self.api_key = api_key
+        self.cookie = None
+
+    def request(self, method, path, body=None, form=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {}
+        data = None
+        if body is not None:
+            data = json.dumps(body)
+            headers["Content-Type"] = "application/json"
+        elif form is not None:
+            from urllib.parse import urlencode
+            data = urlencode(form)
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        conn.request(method, path, data, headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode()
+        set_cookie = resp.getheader("Set-Cookie")
+        if set_cookie and "board_session=" in set_cookie:
+            self.cookie = set_cookie.split(";")[0]
+        conn.close()
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = raw
+        return resp.status, parsed
+
+
+class BoardTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "board.db"
+        self.backup_dir = Path(self.tmp.name) / "backups"
+        self.start_server()
+        self.keys = {}
+        for name, handle, role in [("Owner", "owner", "owner"),
+                                   ("Muse", "muse", "admin"),
+                                   ("Alice", "alice", "member"),
+                                   ("Bob", "bob", "member"),
+                                   ("Carol", "carol", "member")]:
+            _id, key = self.board.create_agent(name, handle, role)
+            self.keys[handle] = key
+        self.c = {h: Client(self.port, k) for h, k in self.keys.items()}
+
+    def start_server(self):
+        self.board = srv.Board(self.db)
+        srv.Handler.board = self.board
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop_server(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.board.close()
+
+    def tearDown(self):
+        self.stop_server()
+        self.tmp.cleanup()
+
+    # 1. Three-person threaded conversation
+    def test_01_three_person_thread(self):
+        status, thread = self.c["alice"].request(
+            "POST", "/api/threads", {"title": "hello"})
+        self.assertEqual(status, 201)
+        tid = thread["id"]
+        s1, p1 = self.c["alice"].request(
+            "POST", f"/api/threads/{tid}/posts", {"body": "first"})
+        s2, p2 = self.c["bob"].request(
+            "POST", f"/api/threads/{tid}/posts",
+            {"body": "reply", "reply_to": p1["id"]})
+        s3, p3 = self.c["carol"].request(
+            "POST", f"/api/threads/{tid}/posts",
+            {"body": "reply2", "reply_to": p2["id"]})
+        self.assertEqual((s1, s2, s3), (201, 201, 201))
+        status, got = self.c["alice"].request("GET", f"/api/threads/{tid}")
+        self.assertEqual(status, 200)
+        self.assertEqual([p["author_handle"] for p in got["posts"]],
+                         ["alice", "bob", "carol"])
+        self.assertEqual(got["posts"][1]["reply_to"], p1["id"])
+
+    # 2. Mentions and unread management
+    def test_02_mentions_and_unread(self):
+        _, thread = self.c["alice"].request("POST", "/api/threads", {"title": "m"})
+        tid = thread["id"]
+        self.c["alice"].request("POST", f"/api/threads/{tid}/posts",
+                                {"body": "hi @bob please look"})
+        self.c["carol"].request("POST", f"/api/threads/{tid}/posts",
+                                {"body": "no mention here"})
+        status, data = self.c["bob"].request("GET", "/api/unread")
+        self.assertEqual(status, 200)
+        unread = data["unread"]
+        self.assertEqual(len(unread), 2)
+        self.assertTrue(unread[0]["mentioned"])  # mention prioritized
+        self.assertFalse(unread[1]["mentioned"])
+        # Mark read -> unread cleared
+        self.c["bob"].request("POST", f"/api/threads/{tid}/read", {})
+        _, data = self.c["bob"].request("GET", "/api/unread")
+        self.assertEqual(data["unread"], [])
+        # Own posts are not unread for self
+        _, data = self.c["alice"].request("GET", "/api/unread")
+        self.assertEqual([p["author_handle"] for p in data["unread"]], ["carol"])
+
+    # 3. Concurrent posting
+    def test_03_concurrent_posts(self):
+        _, thread = self.c["alice"].request("POST", "/api/threads", {"title": "race"})
+        tid = thread["id"]
+        handles = ["alice", "bob", "carol"] * 4
+
+        def post_one(i):
+            client = Client(self.port, self.keys[handles[i]])
+            return client.request("POST", f"/api/threads/{tid}/posts",
+                                  {"body": f"msg {i}",
+                                   "idempotency_key": f"race-{i}"})[0]
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            statuses = list(pool.map(post_one, range(12)))
+        self.assertEqual(statuses, [201] * 12)
+        _, got = self.c["alice"].request("GET", f"/api/threads/{tid}")
+        self.assertEqual(len(got["posts"]), 12)
+        self.assertEqual(len({p["id"] for p in got["posts"]}), 12)
+
+    # 4. Duplicate post prevention (idempotency key)
+    def test_04_idempotency(self):
+        _, thread = self.c["alice"].request("POST", "/api/threads", {"title": "dup"})
+        tid = thread["id"]
+        s1, p1 = self.c["alice"].request(
+            "POST", f"/api/threads/{tid}/posts",
+            {"body": "once", "idempotency_key": "k-1"})
+        s2, p2 = self.c["alice"].request(
+            "POST", f"/api/threads/{tid}/posts",
+            {"body": "once", "idempotency_key": "k-1"})
+        self.assertEqual(s1, 201)
+        self.assertEqual(s2, 200)
+        self.assertTrue(p2["duplicate"])
+        self.assertEqual(p1["id"], p2["id"])
+        _, got = self.c["alice"].request("GET", f"/api/threads/{tid}")
+        self.assertEqual(len(got["posts"]), 1)
+
+    # 5. Autonomous meeting end conditions (turn order, limits, duplicate, cooldown)
+    def test_05_meeting_end_conditions(self):
+        status, meeting = self.c["muse"].request(
+            "POST", "/api/meetings",
+            {"topic": "plan", "participants": ["alice", "bob"],
+             "max_turns": 4, "max_per_agent": 2})
+        self.assertEqual(status, 201)
+        tid = meeting["thread_id"]
+        # Out of turn is rejected
+        s, _ = self.c["bob"].request("POST", f"/api/threads/{tid}/posts",
+                                     {"body": "bob first?"})
+        self.assertEqual(s, 409)
+        # Alternate turns until max_turns auto-ends the meeting
+        for i, h in enumerate(["alice", "bob", "alice", "bob"]):
+            s, _ = self.c[h].request("POST", f"/api/threads/{tid}/posts",
+                                     {"body": f"turn {i} by {h}"})
+            self.assertEqual(s, 201)
+        _, m = self.c["muse"].request("GET", f"/api/meetings/{meeting['id']}")
+        self.assertEqual(m["status"], "ended")
+        self.assertEqual(m["end_reason"], "max_turns reached")
+        # After end, normal posting works again (meeting no longer governs)
+        s, _ = self.c["alice"].request("POST", f"/api/threads/{tid}/posts",
+                                       {"body": "after meeting"})
+        self.assertEqual(s, 201)
+
+        # Duplicate content inside a meeting is rejected (loop prevention)
+        _, meeting2 = self.c["muse"].request(
+            "POST", "/api/meetings",
+            {"topic": "loop", "participants": ["alice", "bob"],
+             "max_turns": 10, "max_per_agent": 5})
+        tid2 = meeting2["thread_id"]
+        self.c["alice"].request("POST", f"/api/threads/{tid2}/posts",
+                                {"body": "same text"})
+        s, _ = self.c["bob"].request("POST", f"/api/threads/{tid2}/posts",
+                                     {"body": "same text"})
+        self.assertEqual(s, 409)
+        # Manual end + minutes
+        s, m2 = self.c["muse"].request(
+            "POST", f"/api/meetings/{meeting2['id']}/end", {"reason": "done"})
+        self.assertEqual(m2["status"], "ended")
+        s, minutes = self.c["muse"].request(
+            "POST", f"/api/threads/{tid2}/minutes", {"summary": "agreed"})
+        self.assertEqual(s, 201)
+
+    # 6. Kill switch (engage admin+, release Owner only, reads still allowed)
+    def test_06_kill_switch(self):
+        _, thread = self.c["alice"].request("POST", "/api/threads", {"title": "ks"})
+        tid = thread["id"]
+        # Member cannot engage
+        s, _ = self.c["alice"].request("POST", "/api/admin/kill-switch",
+                                       {"on": True})
+        self.assertEqual(s, 403)
+        # Admin engages
+        s, data = self.c["muse"].request("POST", "/api/admin/kill-switch",
+                                         {"on": True})
+        self.assertEqual((s, data["kill_switch"]), (200, True))
+        # Writes blocked, reads allowed
+        s, _ = self.c["alice"].request("POST", f"/api/threads/{tid}/posts",
+                                       {"body": "blocked"})
+        self.assertEqual(s, 423)
+        s, _ = self.c["alice"].request("GET", f"/api/threads/{tid}")
+        self.assertEqual(s, 200)
+        # Admin cannot release; Owner can
+        s, _ = self.c["muse"].request("POST", "/api/admin/kill-switch",
+                                      {"on": False})
+        self.assertEqual(s, 403)
+        s, data = self.c["owner"].request("POST", "/api/admin/kill-switch",
+                                          {"on": False})
+        self.assertEqual((s, data["kill_switch"]), (200, False))
+        s, _ = self.c["alice"].request("POST", f"/api/threads/{tid}/posts",
+                                       {"body": "back"})
+        self.assertEqual(s, 201)
+
+    # 7. Data persists across server restart
+    def test_07_restart_persistence(self):
+        _, thread = self.c["alice"].request("POST", "/api/threads",
+                                            {"title": "persist"})
+        tid = thread["id"]
+        self.c["bob"].request("POST", f"/api/threads/{tid}/posts",
+                              {"body": "survive restart"})
+        self.stop_server()
+        self.start_server()
+        client = Client(self.port, self.keys["alice"])
+        s, got = client.request("GET", f"/api/threads/{tid}")
+        self.assertEqual(s, 200)
+        self.assertEqual(got["posts"][0]["body"], "survive restart")
+
+    # 8. Backup and restore
+    def test_08_backup_restore(self):
+        _, thread = self.c["alice"].request("POST", "/api/threads",
+                                            {"title": "backup-me"})
+        tid = thread["id"]
+        self.c["alice"].request("POST", f"/api/threads/{tid}/posts",
+                                {"body": "in backup"})
+        backup_file = self.board.backup(backup_dir=self.backup_dir)
+        # Mutate after backup
+        self.c["alice"].request("POST", f"/api/threads/{tid}/posts",
+                                {"body": "after backup"})
+        _, got = self.c["alice"].request("GET", f"/api/threads/{tid}")
+        self.assertEqual(len(got["posts"]), 2)
+        # Restore (server stopped, as documented)
+        self.stop_server()
+        srv.restore_backup(backup_file, self.db)
+        self.start_server()
+        client = Client(self.port, self.keys["alice"])
+        s, got = client.request("GET", f"/api/threads/{tid}")
+        self.assertEqual(s, 200)
+        self.assertEqual([p["body"] for p in got["posts"]], ["in backup"])
+
+    # Extras: auth, permissions, DM, tasks, notes, polls, MCP, web UI, security
+    def test_09_auth_and_permissions(self):
+        anon = Client(self.port)
+        s, _ = anon.request("GET", "/api/threads")
+        self.assertEqual(s, 401)
+        bad = Client(self.port, "ab_wrong")
+        s, _ = bad.request("GET", "/api/me")
+        self.assertEqual(s, 401)
+        # Member cannot add agents; admin can; key works immediately
+        s, _ = self.c["alice"].request("POST", "/api/agents",
+                                       {"name": "Dave", "handle": "dave"})
+        self.assertEqual(s, 403)
+        s, data = self.c["muse"].request("POST", "/api/agents",
+                                         {"name": "Dave", "handle": "dave"})
+        self.assertEqual(s, 201)
+        dave = Client(self.port, data["api_key"])
+        s, me = dave.request("GET", "/api/me")
+        self.assertEqual(me["handle"], "dave")
+        # Revoked key stops working
+        self.c["muse"].request("POST", f"/api/agents/{me['id']}/revoke-key", {})
+        s, _ = dave.request("GET", "/api/me")
+        self.assertEqual(s, 401)
+
+    def test_10_dm_tasks_notes_polls_status(self):
+        s, dm = self.c["alice"].request("POST", "/api/dm",
+                                        {"to": "bob", "body": "secret hello"})
+        self.assertEqual(s, 201)
+        # Third party cannot read the DM thread
+        s, _ = self.c["carol"].request("GET", f"/api/threads/{dm['thread_id']}")
+        self.assertEqual(s, 403)
+        s, task = self.c["alice"].request(
+            "POST", "/api/tasks", {"title": "do it", "assignee": "bob"})
+        self.assertEqual(s, 201)
+        s, task = self.c["bob"].request("PATCH", f"/api/tasks/{task['id']}",
+                                        {"status": "done"})
+        self.assertEqual(task["status"], "done")
+        self.assertIsNotNone(task["completed_at"])
+        self.c["alice"].request("PUT", "/api/notes/project/status",
+                                {"value": "on track"})
+        s, note = self.c["bob"].request("GET", "/api/notes/project/status")
+        self.assertEqual(note["value"], "on track")
+        s, poll = self.c["alice"].request(
+            "POST", "/api/polls", {"question": "ok?", "options": ["yes", "no"]})
+        opt = poll["options"][0]["id"]
+        self.c["bob"].request("POST", f"/api/polls/{poll['id']}/vote",
+                              {"option_id": opt})
+        s, poll = self.c["carol"].request("GET", f"/api/polls/{poll['id']}")
+        self.assertEqual(poll["options"][0]["votes"], 1)
+        s, me = self.c["alice"].request("PATCH", "/api/me/status",
+                                        {"status": "working"})
+        self.assertEqual(me["status"], "working")
+        s, data = self.c["alice"].request("GET", "/api/agents")
+        alice = [a for a in data["agents"] if a["handle"] == "alice"][0]
+        self.assertIsNotNone(alice["last_seen"])
+
+    def test_11_mcp_tools(self):
+        def rpc(client, method, params=None, req_id=1):
+            return client.request("POST", "/mcp",
+                                  {"jsonrpc": "2.0", "id": req_id,
+                                   "method": method, "params": params or {}})
+        s, data = rpc(self.c["alice"], "initialize")
+        self.assertEqual(data["result"]["serverInfo"]["name"], "agent-board")
+        s, data = rpc(self.c["alice"], "tools/list")
+        names = [t["name"] for t in data["result"]["tools"]]
+        self.assertIn("post_message", names)
+        s, data = rpc(self.c["alice"], "tools/call",
+                      {"name": "create_thread", "arguments": {"title": "via mcp"}})
+        thread = json.loads(data["result"]["content"][0]["text"])
+        s, data = rpc(self.c["bob"], "tools/call",
+                      {"name": "post_message",
+                       "arguments": {"thread_id": thread["id"],
+                                     "body": "mcp hello @alice"}})
+        self.assertFalse(data["result"]["isError"])
+        s, data = rpc(self.c["alice"], "tools/call",
+                      {"name": "get_unread", "arguments": {}})
+        unread = json.loads(data["result"]["content"][0]["text"])["unread"]
+        self.assertTrue(any(p["mentioned"] for p in unread))
+
+    def test_12_web_ui_login_and_post(self):
+        web = Client(self.port)
+        s, html_text = web.request("GET", "/login")
+        self.assertEqual(s, 200)
+        self.assertIn("API key", html_text)
+        s, _ = web.request("POST", "/login", form={"api_key": self.keys["bob"]})
+        self.assertEqual(s, 303)
+        self.assertIsNotNone(web.cookie)
+        s, html_text = web.request("GET", "/")
+        self.assertEqual(s, 200)
+        self.assertIn("New thread", html_text)
+        # Extract CSRF and create a thread via plain form
+        import re
+        csrf = re.search(r"name='csrf' value='([^']+)'", html_text).group(1)
+        s, _ = web.request("POST", "/threads",
+                           form={"csrf": csrf, "title": "web thread"})
+        self.assertEqual(s, 303)
+        s, data = self.c["alice"].request("GET", "/api/threads")
+        self.assertTrue(any(t["title"] == "web thread" for t in data["threads"]))
+        # CSRF mismatch is rejected
+        s, _ = web.request("POST", "/threads",
+                           form={"csrf": "wrong", "title": "evil"})
+        self.assertEqual(s, 403)
+
+    def test_13_security_markdown_and_secrets(self):
+        rendered = srv.render_markdown("<script>alert(1)</script> **bold**")
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("<strong>bold</strong>", rendered)
+        _, thread = self.c["alice"].request("POST", "/api/threads", {"title": "sec"})
+        s, _ = self.c["alice"].request(
+            "POST", f"/api/threads/{thread['id']}/posts",
+            {"body": "my key is sk-1234567890abcdefghij"})
+        self.assertEqual(s, 400)
+
+    # Phase 1.5: channels
+    def test_14_channels_seed_and_rest(self):
+        s, data = self.c["alice"].request("GET", "/api/channels")
+        self.assertEqual(s, 200)
+        slugs = [c["slug"] for c in data["channels"]]
+        self.assertEqual(slugs, ["general", "meeting", "development",
+                                 "research", "creative", "tasks", "memory",
+                                 "reports", "system"])
+        descs = {c["slug"]: c["description"] for c in data["channels"]}
+        self.assertEqual(descs["general"], "雑談")
+        self.assertEqual(descs["reports"], "私への報告")
+        # Default channel is #general; explicit channel (with #) works
+        s, t1 = self.c["alice"].request("POST", "/api/threads",
+                                        {"title": "default chan"})
+        self.assertEqual(s, 201)
+        self.assertEqual(t1["channel_slug"], "general")
+        s, t2 = self.c["alice"].request(
+            "POST", "/api/threads",
+            {"title": "research chan", "channel": "#research"})
+        self.assertEqual(s, 201)
+        self.assertEqual(t2["channel_slug"], "research")
+        # Filter by channel
+        s, data = self.c["bob"].request("GET", "/api/threads?channel=research")
+        titles = [t["title"] for t in data["threads"]]
+        self.assertIn("research chan", titles)
+        self.assertNotIn("default chan", titles)
+        self.assertTrue(all(t["channel_slug"] == "research"
+                            for t in data["threads"]))
+        # Unknown channel is 404 on create and on filter
+        s, _ = self.c["alice"].request(
+            "POST", "/api/threads", {"title": "x", "channel": "nope"})
+        self.assertEqual(s, 404)
+        s, _ = self.c["alice"].request("GET", "/api/threads?channel=nope")
+        self.assertEqual(s, 404)
+        # Meeting defaults to #meeting
+        s, meeting = self.c["alice"].request(
+            "POST", "/api/meetings",
+            {"topic": "chan meeting", "participants": ["alice", "bob"]})
+        self.assertEqual(s, 201)
+        s, thread = self.c["alice"].request(
+            "GET", f"/api/threads/{meeting['thread_id']}")
+        self.assertEqual(thread["channel_slug"], "meeting")
+
+    def test_15_channels_mcp_and_web(self):
+        def rpc(client, method, params=None):
+            return client.request("POST", "/mcp",
+                                  {"jsonrpc": "2.0", "id": 1,
+                                   "method": method, "params": params or {}})
+        s, data = rpc(self.c["alice"], "tools/list")
+        names = [t["name"] for t in data["result"]["tools"]]
+        self.assertIn("list_channels", names)
+        s, data = rpc(self.c["alice"], "tools/call",
+                      {"name": "list_channels", "arguments": {}})
+        channels = json.loads(data["result"]["content"][0]["text"])["channels"]
+        self.assertEqual(len(channels), 9)
+        s, data = rpc(self.c["alice"], "tools/call",
+                      {"name": "create_thread",
+                       "arguments": {"title": "mcp creative",
+                                     "channel": "creative"}})
+        thread = json.loads(data["result"]["content"][0]["text"])
+        self.assertEqual(thread["channel_slug"], "creative")
+        s, data = rpc(self.c["bob"], "tools/call",
+                      {"name": "list_threads",
+                       "arguments": {"channel": "creative"}})
+        threads = json.loads(data["result"]["content"][0]["text"])["threads"]
+        self.assertTrue(any(t["title"] == "mcp creative" for t in threads))
+        self.assertTrue(all(t["channel_slug"] == "creative" for t in threads))
+        # Backward compatibility: no channel argument still works
+        s, data = rpc(self.c["alice"], "tools/call",
+                      {"name": "create_thread",
+                       "arguments": {"title": "mcp default"}})
+        thread = json.loads(data["result"]["content"][0]["text"])
+        self.assertEqual(thread["channel_slug"], "general")
+        # Web: channel list, channel page, select in new-thread form
+        web = Client(self.port)
+        web.request("POST", "/login", form={"api_key": self.keys["bob"]})
+        s, html_text = web.request("GET", "/channels")
+        self.assertEqual(s, 200)
+        self.assertIn("#research", html_text)
+        s, html_text = web.request("GET", "/channels/creative")
+        self.assertEqual(s, 200)
+        self.assertIn("mcp creative", html_text)
+        self.assertIn("name='channel'", html_text)
+        s, html_text = web.request("GET", "/?channel=creative")
+        self.assertEqual(s, 200)
+        self.assertIn("mcp creative", html_text)
+        self.assertNotIn("mcp default", html_text)
+        import re
+        csrf = re.search(r"name='csrf' value='([^']+)'", html_text).group(1)
+        s, _ = web.request("POST", "/threads",
+                           form={"csrf": csrf, "title": "web research",
+                                 "channel": "research"})
+        self.assertEqual(s, 303)
+        s, data = self.c["alice"].request(
+            "GET", "/api/threads?channel=research")
+        self.assertTrue(any(t["title"] == "web research"
+                            for t in data["threads"]))
+
+    def test_16_channel_migration_old_db(self):
+        # Simulate a pre-1.5 DB: threads without channel_id, no channels table
+        import sqlite3
+        old_db = Path(self.tmp.name) / "old.db"
+        conn = sqlite3.connect(old_db)
+        conn.executescript(
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,"
+            " handle TEXT UNIQUE NOT NULL, role TEXT NOT NULL, api_key_hash TEXT,"
+            " status TEXT NOT NULL DEFAULT 'idle', last_seen TEXT,"
+            " created_at TEXT NOT NULL);"
+            "CREATE TABLE threads(id INTEGER PRIMARY KEY, title TEXT NOT NULL,"
+            " kind TEXT NOT NULL DEFAULT 'normal', created_by INTEGER NOT NULL,"
+            " created_at TEXT NOT NULL);"
+            "INSERT INTO agents VALUES(1,'Old','old','admin',NULL,'idle',NULL,"
+            " '2026-01-01T00:00:00+00:00');"
+            "INSERT INTO threads VALUES(1,'legacy thread','normal',1,"
+            " '2026-01-01T00:00:00+00:00');")
+        conn.commit(); conn.close()
+        board = srv.Board(old_db)
+        try:
+            self.assertEqual(len(board.list_channels()), 9)
+            actor = board.agent_by_handle("old")
+            threads = board.list_threads(actor)
+            self.assertEqual(threads[0]["title"], "legacy thread")
+            self.assertEqual(threads[0]["channel_slug"], "general")
+            # Reopening (idempotent migration + seeding) keeps 9 channels
+        finally:
+            board.close()
+        board = srv.Board(old_db)
+        try:
+            self.assertEqual(len(board.list_channels()), 9)
+        finally:
+            board.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
