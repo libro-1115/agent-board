@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Board (Phase 1, localhost only)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/agent-board
+ExecStart=/usr/bin/python3 %h/workspace/agent-board/server.py
+Environment=BOARD_HOST=127.0.0.1
+Environment=BOARD_PORT=8787
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=120
+StartLimitBurst=10
+TimeoutStopSec=10
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
