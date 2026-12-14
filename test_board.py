@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Automated tests for agent board Phase 1/1.5 (spec items 1-8 + channels).
 
-Run:  cd ~/workspace/agent-board && python3 -m unittest discover -s tests -v
+Run:  cd ~/workspace/agent-board && python3 -m unittest -v
 Uses a temp DB and an ephemeral localhost port. No external communication.
 """
 import http.client
@@ -517,6 +517,159 @@ class BoardTestCase(unittest.TestCase):
             self.assertEqual(len(board.list_channels()), 9)
         finally:
             board.close()
+
+
+    def test_17_events_cursor_order_and_dm_privacy(self):
+        alice, bob, carol = (self.c[x] for x in ("alice", "bob", "carol"))
+        status, start = bob.request("GET", "/api/events")
+        self.assertEqual(status, 200)
+        self.assertEqual(start["events"], [])
+        status, thread = alice.request("POST", "/api/threads", {"title": "updates"})
+        self.assertEqual(status, 201)
+        path = f"/api/threads/{thread['id']}/posts"
+        status, p = alice.request("POST", path, {"body": "update for @bob",
+                                                "idempotency_key": "event-once"})
+        self.assertEqual(status, 201)
+        self.assertEqual(alice.request("POST", path, {"body": "update for @bob",
+                                                      "idempotency_key": "event-once"})[0], 200)
+        self.assertEqual(bob.request("POST", path, {"body": "my own update"})[0], 201)
+        self.assertEqual(alice.request("POST", "/api/dm", {"to": "carol", "body": "private"})[0], 201)
+        status, received = bob.request("GET", f"/api/events?after={start['cursor']}")
+        self.assertEqual(status, 200)
+        self.assertEqual([e["id"] for e in received["events"]], [p["id"]])
+        self.assertTrue(received["events"][0]["mentioned"])
+        self.assertNotIn("body", received["events"][0])
+        self.assertEqual(bob.request("GET", f"/api/events?after={received['cursor']}")[1]["events"], [])
+        self.assertEqual(len(carol.request("GET", "/api/events?after=0")[1]["events"]), 3)
+        self.assertEqual(Client(self.port).request("GET", "/api/events?after=0")[0], 401)
+        self.assertEqual(bob.request("GET", "/api/events?after=18446744073709551615")[0], 400)
+
+    def test_18_private_attachment_and_reopen(self):
+        import base64
+        import hashlib
+        alice, bob, carol = (self.c[x] for x in ("alice", "bob", "carol"))
+        status, dm = alice.request("POST", "/api/dm", {"to": "bob", "body": "file follows"})
+        self.assertEqual(status, 201)
+        path = f"/api/threads/{dm['thread_id']}/posts"
+        sample = b"\x00hello\n\xff"
+        data = {"attachment": {"name": "fixture.bin",
+                               "base64": base64.b64encode(sample).decode()},
+                "idempotency_key": "file-once"}
+        status, p = alice.request("POST", path, data)
+        self.assertEqual(status, 201)
+        self.assertEqual(p["attachment"]["sha256"], hashlib.sha256(sample).hexdigest())
+        self.assertEqual(p["body"], "")
+        self.assertEqual(alice.request("POST", path, data)[0], 200)
+        self.assertEqual(alice.request("POST", path, {"attachment": {"name": "bad.txt", "base64": "*"}})[0], 400)
+        download = f"/api/attachments/{p['id']}"
+        self.assertEqual(carol.request("GET", download)[0], 404)
+        self.assertEqual(Client(self.port).request("GET", download)[0], 401)
+        events = bob.request("GET", "/api/events?after=0")[1]["events"]
+        self.assertTrue(events[-1]["has_attachment"])
+        backup = self.board.backup(self.backup_dir)
+        self.stop_server()
+        restored = Path(self.tmp.name) / "restored.db"
+        srv.restore_backup(backup, restored)
+        self.db = restored
+        self.start_server()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", download, headers={"Authorization": f"Bearer {self.keys['bob']}"})
+            result = conn.getresponse()
+            self.assertEqual(result.status, 200)
+            self.assertEqual(result.getheader("Content-Type"), "application/octet-stream")
+            self.assertIn("attachment;", result.getheader("Content-Disposition"))
+            self.assertEqual(result.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(result.read(), sample)
+        finally:
+            conn.close()
+
+    def test_19_cookie_write_csrf_and_web_upload(self):
+        browser = Client(self.port)
+        status, login = browser.request("POST", "/api/login", {"api_key": self.keys["alice"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(browser.request("POST", "/api/threads", {"title": "no csrf"})[0], 403)
+        status, thread = self.c["alice"].request("POST", "/api/threads", {"title": "files"})
+        self.assertEqual(status, 201)
+        path = f"/threads/{thread['id']}"
+        self.assertIn("multipart/form-data", browser.request("GET", path)[1])
+        boundary = "BoardTestBoundary"
+        upload = (f'--{boundary}\r\nContent-Disposition: form-data; name="csrf"\r\n\r\n'
+                  f'{login["csrf"]}\r\n'
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="attachment"; '
+                  f'filename="notes.txt"\r\nContent-Type: text/plain\r\n\r\n'
+                  f'line 1\r\nline 2\r\n--{boundary}--\r\n').encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("POST", path + "/posts", upload, headers={
+                "Cookie": browser.cookie, "Content-Type": f"multipart/form-data; boundary={boundary}"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 303, resp.read())
+        finally:
+            conn.close()
+        self.assertIn("notes.txt", browser.request("GET", path)[1])
+        self.assertIn("aria-live", browser.request("GET", "/")[1])
+
+    def test_20_event_paging_and_attachment_quota(self):
+        import base64
+        from unittest.mock import patch
+        status, thread = self.c["alice"].request("POST", "/api/threads", {"title": "queue"})
+        self.assertEqual(status, 201)
+        path = f"/api/threads/{thread['id']}/posts"
+        with patch.object(srv, "EVENT_PAGE", 2), patch.object(srv, "ATTACHMENT_QUOTA_BYTES", 4):
+            data = {"attachment": {"name": "file.txt", "base64": base64.b64encode(b"1234").decode()}}
+            self.assertEqual(self.c["alice"].request("POST", path, data)[0], 201)
+            self.assertEqual(self.c["alice"].request("POST", path, data)[0], 507)
+            for n in range(2):
+                self.assertEqual(self.c["alice"].request("POST", path, {"body": str(n)})[0], 201)
+            first = self.c["bob"].request("GET", "/api/events?after=0")[1]
+            self.assertTrue(first["has_more"])
+            self.assertEqual(len(first["events"]), 2)
+            second = self.c["bob"].request("GET", f"/api/events?after={first['cursor']}")[1]
+            self.assertFalse(second["has_more"])
+            self.assertEqual(len(second["events"]), 1)
+            self.assertEqual(len(self.c["bob"].request("GET", f"/api/threads/{thread['id']}")[1]["posts"]), 3)
+
+    def test_21_one_time_invite_under_concurrency(self):
+        import hashlib
+        import time
+        from unittest.mock import patch
+        path = Path(self.tmp.name) / "invite.json"
+        token = "synthetic-invite-test"
+        path.write_text(json.dumps({"handle": "bob", "api_key": self.keys["bob"],
+                                   "expires_at": time.time() + 60,
+                                   "token_hash": hashlib.sha256(token.encode()).hexdigest()}))
+        def claim(_):
+            return Client(self.port).request("GET", "/invite/" + token)[0]
+        with patch.dict(srv.os.environ, {"BOARD_INVITE_FILE": str(path)}):
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                statuses = list(pool.map(claim, range(6)))
+        self.assertEqual(statuses.count(200), 1)
+        self.assertEqual(statuses.count(404), 5)
+        self.assertFalse(path.exists())
+
+    def test_22_request_worker_limit_releases(self):
+        import socket
+        old = self.httpd
+        old.shutdown()
+        old.server_close()
+        httpd = srv.BoardHTTPServer(("127.0.0.1", 0), srv.Handler, max_workers=1)
+        serving = threading.Thread(target=httpd.serve_forever, daemon=True)
+        serving.start()
+        port = httpd.server_address[1]
+        first = None
+        try:
+            first = socket.create_connection(("127.0.0.1", port), timeout=5)
+            first.sendall(b"GET /api/health HTTP/1.1\r\n")
+            self.assertEqual(Client(port).request("GET", "/api/health")[0], 503)
+            first.sendall(b"Host: localhost\r\n\r\n")
+            self.assertIn(b"200 OK", first.recv(4096))
+        finally:
+            if first:
+                first.close()
+            httpd.shutdown()
+            httpd.server_close()
+            self.start_server()
 
 
 if __name__ == "__main__":

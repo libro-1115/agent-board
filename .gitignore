@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-*
+*.sqlite*
+backups/
+keys.local.json
+*.local.json
+.env
+.env.*

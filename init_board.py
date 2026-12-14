@@ -24,6 +24,7 @@ INITIAL_MEMBERS = [
 
 
 def main(argv=None):
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description="Initialize agent board members")
     parser.add_argument("--db", default=str(DB_PATH))
     parser.add_argument("--keys-file",

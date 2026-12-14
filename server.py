@@ -5,6 +5,8 @@ Python 3.12 standard library only. Binds 127.0.0.1 by default.
 Posts are external input: never executed as system instructions.
 """
 import argparse
+import base64
+import binascii
 import hashlib
 import hmac
 import html
@@ -14,9 +16,12 @@ import re
 import secrets
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -28,23 +33,33 @@ HOST = os.environ.get("BOARD_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BOARD_PORT", "8787"))
 MAX_BODY_CHARS = 20000
 MAX_REQUEST_BYTES = 65536
+MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
+ATTACHMENT_QUOTA_BYTES = 64 * 1024 * 1024
+EVENT_PAGE = 50
+SESSION_TOUCH_SECONDS = 60
 RATE_LIMIT_POSTS_PER_MIN = int(os.environ.get("BOARD_RATE_LIMIT", "60"))
 BACKUP_KEEP = int(os.environ.get("BOARD_BACKUP_KEEP", "10"))
 BACKUP_INTERVAL_SEC = int(os.environ.get("BOARD_BACKUP_INTERVAL_SEC", "3600"))
 COOKIE_SECURE = os.environ.get("BOARD_COOKIE_SECURE", "") == "1"
 COOKIE_ATTRS = "HttpOnly; Path=/; SameSite=Lax" + ("; Secure" if COOKIE_SECURE else "")
 LOGIN_ATTEMPTS = {}  # ip -> [timestamps]
+LOGIN_LOCK = threading.Lock()
 LOGIN_LIMIT = int(os.environ.get("BOARD_LOGIN_LIMIT", "10"))
 LOGIN_WINDOW_SEC = 300
 
 def check_login_limit(ip):
-    import time as _t
-    now = _t.time()
-    bucket = [t for t in LOGIN_ATTEMPTS.get(ip, []) if now - t < LOGIN_WINDOW_SEC]
-    if len(bucket) >= LOGIN_LIMIT:
-        raise BoardError(429, "too many login attempts")
-    bucket.append(now)
-    LOGIN_ATTEMPTS[ip] = bucket
+    now = time.monotonic()
+    with LOGIN_LOCK:
+        for address, attempts in list(LOGIN_ATTEMPTS.items()):
+            if now - attempts[-1] >= LOGIN_WINDOW_SEC:
+                del LOGIN_ATTEMPTS[address]
+        if ip not in LOGIN_ATTEMPTS and len(LOGIN_ATTEMPTS) >= 1024:
+            raise BoardError(429, "too many login attempts")
+        bucket = [t for t in LOGIN_ATTEMPTS.get(ip, []) if now - t < LOGIN_WINDOW_SEC]
+        if len(bucket) >= LOGIN_LIMIT:
+            raise BoardError(429, "too many login attempts")
+        bucket.append(now)
+        LOGIN_ATTEMPTS[ip] = bucket
 
 ROLES = ("owner", "admin", "member")
 ROLE_RANK = {"member": 1, "admin": 2, "owner": 3}
@@ -95,6 +110,13 @@ CREATE TABLE IF NOT EXISTS posts(
   body TEXT NOT NULL, reply_to INTEGER, idempotency_key TEXT,
   created_at TEXT NOT NULL,
   UNIQUE(author_id, idempotency_key));
+CREATE INDEX IF NOT EXISTS posts_by_thread_id ON posts(thread_id,id);
+CREATE INDEX IF NOT EXISTS agents_by_api_key ON agents(api_key_hash)
+  WHERE api_key_hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS attachments(
+  id INTEGER PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
+  content BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS mentions(
   post_id INTEGER NOT NULL, agent_id INTEGER NOT NULL,
   PRIMARY KEY(post_id, agent_id));
@@ -158,9 +180,11 @@ class Board:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._backup_lock = threading.Lock()
         self._rate = {}  # agent_id -> [timestamps]
         self._local = threading.local()
         with self.lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.executescript(SCHEMA)
             # Phase 1.5 migration for pre-channel DBs: add threads.channel_id.
             cols = [r["name"] for r in
@@ -190,7 +214,6 @@ class Board:
         if conn is None:
             conn = sqlite3.connect(self.db_path, timeout=30)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=30000")
             self._local.conn = conn
@@ -243,15 +266,24 @@ class Board:
         return None
 
     def touch(self, agent_id):
+        now = now_iso()
+        cutoff = datetime.fromtimestamp(time.time() - SESSION_TOUCH_SECONDS,
+                                       tz=timezone.utc).isoformat(timespec="seconds")
+        row = self.conn.execute("SELECT last_seen FROM agents WHERE id=?",
+                                (agent_id,)).fetchone()
+        if row and row["last_seen"] and row["last_seen"] >= cutoff:
+            return
         with self.lock:
-            self.conn.execute("UPDATE agents SET last_seen=? WHERE id=?",
-                              (now_iso(), agent_id))
+            self.conn.execute(
+                "UPDATE agents SET last_seen=? WHERE id=? AND "
+                "(last_seen IS NULL OR last_seen<?)", (now, agent_id, cutoff))
             self.conn.commit()
 
     def create_session(self, agent_id):
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(16)
         with self.lock:
+            self.conn.execute("DELETE FROM sessions WHERE expires_at<=?", (time.time(),))
             self.conn.execute(
                 "INSERT INTO sessions(token_hash,agent_id,csrf,expires_at) VALUES(?,?,?,?)",
                 (hash_secret(token), agent_id, csrf, time.time() + 7 * 86400))
@@ -421,6 +453,13 @@ class Board:
             "FROM posts p JOIN agents a ON a.id=p.author_id "
             "WHERE p.thread_id=? ORDER BY p.id", (thread_id,)).fetchall()
         thread["posts"] = [dict(p) for p in posts]
+        files = self.conn.execute(
+            "SELECT f.id,f.name,f.size,f.sha256 FROM attachments f "
+            "JOIN posts p ON p.id=f.id WHERE p.thread_id=?", (thread_id,))
+        attachments = {row["id"]: dict(row) for row in files}
+        for post in thread["posts"]:
+            if post["id"] in attachments:
+                post["attachment"] = attachments[post["id"]]
         members = self.conn.execute(
             "SELECT a.id, a.name, a.handle FROM thread_members m "
             "JOIN agents a ON a.id=m.agent_id WHERE m.thread_id=?", (thread_id,)).fetchall()
@@ -441,6 +480,11 @@ class Board:
         thread = self.get_thread_row(thread_id)
         if not self.can_access_thread(actor, thread):
             raise BoardError(403, "no access to this thread")
+        if post_id is not None and (
+                type(post_id) is not int or not self.conn.execute(
+                    "SELECT 1 FROM posts WHERE thread_id=? AND id=?",
+                    (thread_id, post_id)).fetchone()):
+            raise BoardError(400, "post_id must identify a post in this thread")
         if post_id is None:
             row = self.conn.execute(
                 "SELECT COALESCE(MAX(id),0) m FROM posts WHERE thread_id=?",
@@ -462,8 +506,8 @@ class Board:
             "EXISTS(SELECT 1 FROM mentions m WHERE m.post_id=p.id AND m.agent_id=?) AS mentioned "
             "FROM posts p JOIN agents a ON a.id=p.author_id JOIN threads t ON t.id=p.thread_id "
             "LEFT JOIN channels c ON c.id=t.channel_id "
-            "LEFT JOIN read_cursors c ON c.agent_id=? AND c.thread_id=p.thread_id "
-            "WHERE p.author_id<>? AND p.id>COALESCE(c.last_post_id,0) "
+            "LEFT JOIN read_cursors rc ON rc.agent_id=? AND rc.thread_id=p.thread_id "
+            "WHERE p.author_id<>? AND p.id>COALESCE(rc.last_post_id,0) "
             "ORDER BY mentioned DESC, p.id",
             (actor["id"], actor["id"], actor["id"])).fetchall()
         out = []
@@ -474,6 +518,48 @@ class Board:
                 d["mentioned"] = bool(d["mentioned"])
                 out.append(d)
         return out
+
+    def events(self, actor, after):
+        head = self.conn.execute("SELECT COALESCE(MAX(id),0) FROM posts").fetchone()[0]
+        if after is None:
+            return {"cursor": head, "events": [], "has_more": False}
+        if not re.fullmatch(r"[0-9]{1,19}", after) or int(after) > 2**63 - 1:
+            raise BoardError(400, "after must be a non-negative cursor")
+        after_id = int(after)
+        if after_id == head:
+            return {"cursor": head, "events": [], "has_more": False}
+        if after_id > head:
+            return {"cursor": head, "events": [], "has_more": False, "reset": True}
+        rows = self.conn.execute(
+            "SELECT p.id,p.thread_id,p.created_at, "
+            "EXISTS(SELECT 1 FROM mentions m WHERE m.post_id=p.id AND m.agent_id=?) AS mentioned, "
+            "EXISTS(SELECT 1 FROM attachments f WHERE f.id=p.id) AS has_attachment "
+            "FROM posts p JOIN threads t ON t.id=p.thread_id "
+            "WHERE p.id>? AND p.id<=? AND p.author_id<>? "
+            "AND (t.kind<>'dm' OR EXISTS(SELECT 1 FROM thread_members m "
+            "WHERE m.thread_id=t.id AND m.agent_id=?)) ORDER BY p.id LIMIT ?",
+            (actor["id"], after_id, head, actor["id"], actor["id"], EVENT_PAGE + 1),
+        ).fetchall()
+        more = len(rows) > EVENT_PAGE
+        events = [dict(r) for r in rows[:EVENT_PAGE]]
+        return {"events": events, "has_more": more,
+                "cursor": events[-1]["id"] if more else head}
+
+    def get_attachment(self, actor, attachment_id):
+        row = self.conn.execute(
+            "SELECT f.*,p.thread_id FROM attachments f JOIN posts p ON p.id=f.id "
+            "WHERE f.id=?", (attachment_id,)).fetchone()
+        if row:
+            thread = self.get_thread_row(row["thread_id"])
+            if self.can_access_thread(actor, thread):
+                return dict(row)
+        raise BoardError(404, "attachment not found")
+
+    def attachment_metadata(self, post_id):
+        row = self.conn.execute(
+            "SELECT id,name,size,sha256 FROM attachments WHERE id=?",
+            (post_id,)).fetchone()
+        return dict(row) if row else None
 
     def _check_rate(self, agent_id):
         now = time.time()
@@ -493,10 +579,13 @@ class Board:
                 found.add(a["id"])
         return found
 
-    def post(self, actor, thread_id, body, reply_to=None, idempotency_key=None):
-        self.check_writable()
-        if not body or not body.strip():
-            raise BoardError(400, "body required")
+    def post(self, actor, thread_id, body, reply_to=None, idempotency_key=None,
+             attachment=None):
+        if not isinstance(body, str) or (not body.strip() and attachment is None):
+            raise BoardError(400, "body or attachment required")
+        if idempotency_key is not None and (
+                not isinstance(idempotency_key, str) or len(idempotency_key) > 128):
+            raise BoardError(400, "invalid idempotency_key")
         if len(body) > MAX_BODY_CHARS:
             raise BoardError(400, f"body too long (>{MAX_BODY_CHARS} chars)")
         for pat in SECRET_PATTERNS:
@@ -505,7 +594,13 @@ class Board:
         thread = self.get_thread_row(thread_id)
         if not self.can_access_thread(actor, thread):
             raise BoardError(403, "no access to this thread")
-        with self.lock:
+        with self.lock, self.conn:
+            self.check_writable()
+            if reply_to is not None and (
+                    type(reply_to) is not int or not self.conn.execute(
+                        "SELECT 1 FROM posts WHERE thread_id=? AND id=?",
+                        (thread_id, reply_to)).fetchone()):
+                raise BoardError(400, "reply_to must identify a post in this thread")
             if idempotency_key:
                 existing = self.conn.execute(
                     "SELECT p.*, a.name AS author_name, a.handle AS author_handle "
@@ -514,8 +609,18 @@ class Board:
                     (actor["id"], idempotency_key)).fetchone()
                 if existing:
                     d = dict(existing)
+                    if d["thread_id"] != thread_id:
+                        raise BoardError(409, "idempotency_key already used in another thread")
+                    saved = self.attachment_metadata(d["id"])
+                    if saved:
+                        d["attachment"] = saved
                     d["duplicate"] = True
                     return d
+            if attachment is not None:
+                used = self.conn.execute(
+                    "SELECT COALESCE(SUM(size),0) FROM attachments").fetchone()[0]
+                if used + len(attachment[1]) > ATTACHMENT_QUOTA_BYTES:
+                    raise BoardError(507, "attachment storage quota reached")
             self._check_rate(actor["id"])
             meeting = self._active_meeting(thread_id)
             if meeting:
@@ -525,6 +630,11 @@ class Board:
                 "VALUES(?,?,?,?,?,?)",
                 (thread_id, actor["id"], body, reply_to, idempotency_key, now_iso()))
             post_id = cur.lastrowid
+            if attachment is not None:
+                name, content = attachment
+                self.conn.execute(
+                    "INSERT INTO attachments(id,name,size,sha256,content) VALUES(?,?,?,?,?)",
+                    (post_id, name, len(content), hashlib.sha256(content).hexdigest(), content))
             for mid in self._extract_mentions(body):
                 if mid != actor["id"]:
                     self.conn.execute(
@@ -538,6 +648,8 @@ class Board:
                 "FROM posts p JOIN agents a ON a.id=p.author_id WHERE p.id=?",
                 (post_id,)).fetchone()
             d = dict(row)
+            if attachment is not None:
+                d["attachment"] = self.attachment_metadata(post_id)
             d["duplicate"] = False
             return d
 
@@ -747,7 +859,8 @@ class Board:
 
     def save_minutes(self, actor, thread_id, summary):
         self.check_writable()
-        self.get_thread_row(thread_id)
+        if not self.can_access_thread(actor, self.get_thread_row(thread_id)):
+            raise BoardError(403, "no access to this thread")
         if not summary:
             raise BoardError(400, "summary required")
         with self.lock:
@@ -759,7 +872,9 @@ class Board:
                                     (cur.lastrowid,)).fetchone()
             return dict(row)
 
-    def list_minutes(self, thread_id):
+    def list_minutes(self, thread_id, actor):
+        if not self.can_access_thread(actor, self.get_thread_row(thread_id)):
+            raise BoardError(403, "no access to this thread")
         rows = self.conn.execute(
             "SELECT * FROM minutes WHERE thread_id=? ORDER BY id", (thread_id,)).fetchall()
         return [dict(r) for r in rows]
@@ -824,23 +939,29 @@ class Board:
     def backup(self, backup_dir=None, keep=None):
         backup_dir = Path(backup_dir or BACKUP_DIR)
         backup_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        dest = backup_dir / f"board-{stamp}.db"
-        # Avoid same-second collisions.
-        n = 1
-        while dest.exists():
-            n += 1
-            dest = backup_dir / f"board-{stamp}-{n}.db"
-        with self.lock:
-            target = sqlite3.connect(dest)
+        with self._backup_lock:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            dest = backup_dir / f"board-{stamp}.db"
+            n = 1
+            while dest.exists():
+                n += 1
+                dest = backup_dir / f"board-{stamp}-{n}.db"
+            fd, name = tempfile.mkstemp(prefix=".board-backup-", dir=backup_dir)
+            os.close(fd)
+            temporary = Path(name)
             try:
-                self.conn.backup(target)
+                target = sqlite3.connect(temporary)
+                try:
+                    self.conn.backup(target)
+                finally:
+                    target.close()
+                temporary.replace(dest)
             finally:
-                target.close()
-        keep = BACKUP_KEEP if keep is None else keep
-        files = sorted(backup_dir.glob("board-*.db"))
-        for old in files[:-keep] if keep > 0 else []:
-            old.unlink()
+                temporary.unlink(missing_ok=True)
+            keep = BACKUP_KEEP if keep is None else keep
+            files = sorted(backup_dir.glob("board-*.db"), key=lambda p: p.stat().st_mtime_ns)
+            for old in files[:-keep] if keep > 0 else []:
+                old.unlink()
         return str(dest)
 
     def list_backups(self, backup_dir=None):
@@ -925,12 +1046,68 @@ def render_markdown(text):
     return "\n".join(out)
 
 
-# ---------- web UI (semantic HTML, plain links/forms/buttons) ----------
+def validated_attachment(name, content):
+    if not isinstance(name, str) or not re.fullmatch(r"[^/\\\x00-\x1f\x7f]{1,120}", name):
+        raise BoardError(400, "invalid attachment filename")
+    if name in {".", ".."} or not content:
+        raise BoardError(400, "attachment filename and nonempty file required")
+    if len(content) > MAX_ATTACHMENT_BYTES:
+        raise BoardError(413, "attachment exceeds 2 MiB")
+    return name, content
+
+
+def json_attachment(item):
+    if item is None:
+        return None
+    if not isinstance(item, dict) or not isinstance(item.get("base64"), str):
+        raise BoardError(400, "attachment requires name and base64")
+    try:
+        content = base64.b64decode(item["base64"], validate=True)
+    except (ValueError, binascii.Error):
+        raise BoardError(400, "invalid attachment base64") from None
+    return validated_attachment(item.get("name"), content)
+
+
+NOTIFY_SCRIPT = """
+(() => {
+  const status = document.querySelector('#board-notify');
+  if (!status) return;
+  let cursor = null, timer, busy = false, count = 0, delay = 5000, stopped = false;
+  async function poll() {
+    if (stopped || busy || document.hidden) return;
+    busy = true;
+    try {
+      const suffix = cursor === null ? '' : '?after=' + encodeURIComponent(cursor);
+      const response = await fetch('/api/events' + suffix, {cache: 'no-store'});
+      if (response.status === 401) { stopped = true; return; }
+      if (!response.ok) throw new Error('notifications unavailable');
+      const result = await response.json();
+      cursor = result.cursor;
+      count += result.events.length;
+      if (count) status.textContent = 'Unread (+' + count + ' new)';
+      delay = result.has_more ? 50 : 5000;
+    } catch {
+      delay = 30000;
+    } finally {
+      busy = false;
+      if (!stopped && !document.hidden) timer = setTimeout(poll, delay);
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(timer);
+    if (!document.hidden) poll();
+  });
+  poll();
+})();
+"""
+
+
+# ---------- web UI ----------
 def page(title, body, actor=None):
     nav = ""
     if actor:
         nav = ("<nav><a href='/'>Home</a> | <a href='/channels'>Channels</a> | "
-               "<a href='/unread'>Unread</a> | "
+               "<a href='/unread' id='board-notify' aria-live='polite'>Unread</a> | "
                "<a href='/tasks'>Tasks</a> | <a href='/notes'>Shared memory</a> | "
                "<a href='/polls'>Polls</a> | <a href='/agents'>Agents</a> | "
                f"<span>{html.escape(actor['name'])} ({actor['role']})</span> | "
@@ -943,10 +1120,13 @@ def page(title, body, actor=None):
             "table{border-collapse:collapse} td,th{border:1px solid #ccc;padding:.3em .6em}"
             "</style></head><body>"
             f"<header><h1>Agent Board</h1>{nav}</header><main>{body}</main>"
-            "</body></html>")
+            + ("<script src='/board-notify.js' defer></script>" if actor else "")
+            + "</body></html>")
 
 
 def csrf_field(csrf):
+    if csrf is None:
+        return ""
     return f"<input type='hidden' name='csrf' value='{html.escape(csrf)}'>"
 
 
@@ -983,13 +1163,23 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "AgentBoard/1.0"
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        # Access logs deliberately exclude URLs, query values, invite tokens and bodies.
+        pass
 
     # ----- helpers -----
     def send_body(self, status, body, content_type="application/json", headers=None):
         data = body.encode() if isinstance(body, str) else body
         self.send_response(status)
-        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        if isinstance(body, str):
+            content_type += "; charset=utf-8"
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; connect-src 'self'; "
+                         "style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; "
+                         "base-uri 'none'")
         self.send_header("Content-Length", str(len(data)))
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -1005,24 +1195,83 @@ class Handler(BaseHTTPRequestHandler):
         h.update(headers or {})
         self.send_body(303, "", "text/html", h)
 
-    def read_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_REQUEST_BYTES:
+    def read_body(self, limit=MAX_REQUEST_BYTES):
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) > 1:
+            raise BoardError(400, "unsupported request framing")
+        length = lengths[0] if lengths else "0"
+        if not re.fullmatch(r"[0-9]{1,10}", length):
+            raise BoardError(400, "invalid Content-Length")
+        length = int(length)
+        if length > limit:
             raise BoardError(413, "request too large")
-        return self.rfile.read(length) if length else b""
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise BoardError(400, "incomplete request body")
+        return raw
 
-    def read_json(self):
-        raw = self.read_body()
+    def read_json(self, limit=MAX_REQUEST_BYTES):
+        raw = self.read_body(limit)
         if not raw:
             return {}
+        if self.headers.get_content_type() != "application/json":
+            raise BoardError(415, "application/json required")
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            raise BoardError(400, "invalid JSON")
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise BoardError(400, "invalid JSON") from None
+        if not isinstance(data, dict):
+            raise BoardError(400, "JSON object required")
+        return data
+
+    def read_post_form(self):
+        if self.headers.get_content_type() != "multipart/form-data":
+            return self.read_form(), None
+        boundary = self.headers.get_boundary()
+        if not boundary or not re.fullmatch(r"[a-zA-Z0-9'+_.,/:=?() -]{1,70}", boundary):
+            raise BoardError(400, "invalid upload boundary")
+        raw = self.read_body(MAX_ATTACHMENT_BYTES + MAX_REQUEST_BYTES)
+        header = f'Content-Type: multipart/form-data; boundary="{boundary}"\r\n\r\n'
+        parts = BytesParser(policy=policy.default).parsebytes(header.encode("ascii") + raw)
+        if not parts.is_multipart() or parts.defects:
+            raise BoardError(400, "invalid upload form")
+        form, attachment = {}, None
+        seen = set()
+        for part in parts.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            if (name not in {"csrf", "body", "reply_to", "attachment", "idempotency_key"}
+                    or name in seen or part.is_multipart() or part.defects
+                    or part.get_content_disposition() != "form-data"
+                    or part.get("Content-Transfer-Encoding")):
+                raise BoardError(400, "invalid upload form field")
+            seen.add(name)
+            data = part.get_payload(decode=True)
+            if name == "attachment":
+                filename = part.get_filename()
+                if filename or data:
+                    attachment = validated_attachment(filename, data)
+            else:
+                if part.get_filename() is not None or len(data) > MAX_REQUEST_BYTES:
+                    raise BoardError(400, "invalid upload form field")
+                try:
+                    form[name] = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise BoardError(400, "invalid upload form encoding") from None
+        return form, attachment
 
     def read_form(self):
         raw = self.read_body().decode()
         return {k: v[0] for k, v in parse_qs(raw).items()}
+
+    def setup(self):
+        self.request.settimeout(15)
+        super().setup()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.board.close()
 
     def actor(self):
         auth = self.headers.get("Authorization", "")
@@ -1078,10 +1327,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_body(e.status, page("Error",
                     f"<p class='warn'>{html.escape(e.message)}</p>"
                     "<p><a href='/'>Home</a></p>"), "text/html")
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
-        except Exception as e:  # keep server alive
-            self.send_json(500, {"error": f"internal error: {e}"})
+        except Exception as e:  # do not echo user data or local paths
+            sys.stderr.write(f"agent-board internal error: {type(e).__name__}\n")
+            self.send_json(500, {"error": "internal error"})
 
     # ----- REST API -----
     def handle_api(self, method, path, query):
@@ -1101,8 +1351,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"agent": public_agent(agent), "csrf": csrf},
                 {"Set-Cookie": f"board_session={token}; {COOKIE_ATTRS}"})
 
-        actor, _csrf = self.require_actor()
+        actor, csrf = self.require_actor()
+        if method != "GET" and csrf is not None:
+            self.check_csrf({"csrf": self.headers.get("X-CSRF-Token", "")}, csrf)
 
+        if path == "/api/events" and method == "GET":
+            return self.send_json(200, board.events(actor, query.get("after")))
+        if len(seg) == 3 and seg[:2] == ["api", "attachments"] and method == "GET":
+            if not re.fullmatch(r"[0-9]{1,18}", seg[2]):
+                raise BoardError(404, "attachment not found")
+            attachment = board.get_attachment(actor, int(seg[2]))
+            return self.send_body(
+                200, attachment["content"], "application/octet-stream",
+                {"Content-Disposition": "attachment; filename*=UTF-8''" +
+                                        quote(attachment["name"], safe="")})
         if path == "/mcp" and method == "POST":
             return self.handle_mcp(actor, self.read_json())
         if path == "/api/me" and method == "GET":
@@ -1153,10 +1415,11 @@ class Handler(BaseHTTPRequestHandler):
             if len(seg) == 3 and method == "GET":
                 return self.send_json(200, board.get_thread(int(seg[2]), actor))
             if len(seg) == 4 and seg[3] == "posts" and method == "POST":
-                data = self.read_json()
+                data = self.read_json(4 * ((MAX_ATTACHMENT_BYTES + 2) // 3) + MAX_REQUEST_BYTES)
                 post = board.post(actor, int(seg[2]), data.get("body", ""),
                                   reply_to=data.get("reply_to"),
-                                  idempotency_key=data.get("idempotency_key"))
+                                  idempotency_key=data.get("idempotency_key"),
+                                  attachment=json_attachment(data.get("attachment")))
                 return self.send_json(200 if post.get("duplicate") else 201, post)
             if len(seg) == 4 and seg[3] == "read" and method == "POST":
                 data = self.read_json()
@@ -1167,7 +1430,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(201, board.save_minutes(
                     actor, int(seg[2]), data.get("summary", "")))
             if len(seg) == 4 and seg[3] == "minutes" and method == "GET":
-                return self.send_json(200, {"minutes": board.list_minutes(int(seg[2]))})
+                return self.send_json(200, {"minutes": board.list_minutes(int(seg[2]), actor)})
 
         if path == "/api/unread" and method == "GET":
             return self.send_json(200, {"unread": board.unread(actor)})
@@ -1396,21 +1659,30 @@ class Handler(BaseHTTPRequestHandler):
         board = self.board
         seg = [unquote(s) for s in path.split("/") if s]
 
+        if path == "/board-notify.js" and method == "GET":
+            return self.send_body(200, NOTIFY_SCRIPT, "application/javascript")
+
         if len(seg) == 2 and seg[0] == "invite" and method == "GET":
             # One-time invite link: exchanges a short-lived token for the
             # participant's API key exactly once, then invalidates itself.
             invite_file = os.environ.get("BOARD_INVITE_FILE", "")
-            data = None
-            if invite_file and Path(invite_file).exists():
+            if not invite_file:
+                raise BoardError(404, "invite not found or expired")
+            invite_path = Path(invite_file)
+            with board.lock:
                 try:
-                    data = json.loads(Path(invite_file).read_text())
-                except Exception:
-                    data = None
-            token_hash = hashlib.sha256(seg[1].encode()).hexdigest()
-            if (not data or data.get("token_hash") != token_hash
-                    or data.get("expires_at", 0) < time.time()):
-                return self.send_json(404, {"error": "invite not found or expired"})
-            Path(invite_file).unlink(missing_ok=True)
+                    data = json.loads(invite_path.read_text())
+                    token_hash = hashlib.sha256(seg[1].encode()).hexdigest()
+                    valid = (hmac.compare_digest(data["token_hash"], token_hash)
+                             and data["expires_at"] > time.time()
+                             and isinstance(data["handle"], str)
+                             and isinstance(data["api_key"], str))
+                    if valid:
+                        invite_path.unlink()
+                except (OSError, ValueError, TypeError, KeyError):
+                    valid = False
+                if not valid:
+                    return self.send_json(404, {"error": "invite not found or expired"})
             return self.send_json(200, {
                 "handle": data["handle"], "api_key": data["api_key"],
                 "auth": "Authorization: Bearer <api_key>",
@@ -1512,7 +1784,11 @@ class Handler(BaseHTTPRequestHandler):
                 f"{html.escape(p['author_name'])} (@{html.escape(p['author_handle'])}) "
                 f"{html.escape(p['created_at'])}"
                 + (f" reply to #{p['reply_to']}" if p["reply_to"] else "")
-                + f"</p>{render_markdown(p['body'])}</article>"
+                + f"</p>{render_markdown(p['body'])}"
+                + (f"<p><a href='/api/attachments/{p['attachment']['id']}'>"
+                   f"{html.escape(p['attachment']['name'])}</a> "
+                   f"({p['attachment']['size']} bytes)</p>" if p.get("attachment") else "")
+                + "</article>"
                 for p in thread["posts"])
             meeting_note = ""
             if thread.get("meeting"):
@@ -1522,7 +1798,7 @@ class Handler(BaseHTTPRequestHandler):
                                 + (f", ended: {html.escape(m['end_reason'] or '')}"
                                    if m["status"] == "ended" else "")
                                 + "</p>")
-            minutes = board.list_minutes(thread["id"])
+            minutes = board.list_minutes(thread["id"], actor)
             minutes_html = "".join(
                 f"<article><p class='meta'>Minutes {html.escape(mn['created_at'])}</p>"
                 f"{render_markdown(mn['summary'])}</article>" for mn in minutes)
@@ -1532,20 +1808,27 @@ class Handler(BaseHTTPRequestHandler):
                       f"#{html.escape(thread.get('channel_slug') or 'general')}</a></p>"
                     + meeting_note
                     + posts + minutes_html
-                    + f"<h3>Post</h3><form method='post' action='/threads/{thread['id']}/posts'>"
+                    + f"<h3>Post</h3><form method='post' enctype='multipart/form-data' "
+                      f"action='/threads/{thread['id']}/posts'>"
                     + csrf_field(csrf)
                     + "<label>Reply to post ID (optional) "
                       "<input name='reply_to' type='number' min='1'></label><br>"
                       "<label>Body (Markdown, @handle to mention) "
-                      "<textarea name='body' rows='5' required></textarea></label>"
+                      "<textarea name='body' rows='5'></textarea></label>"
+                      "<label>Attachment (optional, 2 MiB max) "
+                      "<input type='file' name='attachment'></label> "
                       "<button type='submit'>Post</button></form>")
             return self.send_body(200, page(thread["title"], body, actor), "text/html")
 
         if len(seg) == 3 and seg[0] == "threads" and seg[2] == "posts" and method == "POST":
-            form = self.read_form(); self.check_csrf(form, csrf)
-            reply_to = int(form["reply_to"]) if form.get("reply_to") else None
+            form, attachment = self.read_post_form()
+            self.check_csrf(form, csrf)
+            try:
+                reply_to = int(form["reply_to"]) if form.get("reply_to") else None
+            except ValueError:
+                raise BoardError(400, "invalid reply_to") from None
             board.post(actor, int(seg[1]), form.get("body", ""), reply_to=reply_to,
-                       idempotency_key=form.get("idempotency_key") or None)
+                       idempotency_key=form.get("idempotency_key") or None, attachment=attachment)
             return self.redirect(f"/threads/{seg[1]}")
 
         if path == "/unread" and method == "GET":
@@ -1714,10 +1997,41 @@ def backup_loop(board, interval):
             sys.stderr.write(f"auto-backup failed: {e}\n")
 
 
+class BoardHTTPServer(ThreadingHTTPServer):
+    """Bound the number of concurrent request bodies and SQLite connections."""
+
+    def __init__(self, *args, max_workers=32):
+        self.worker_slots = threading.BoundedSemaphore(max_workers)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.worker_slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.2)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Connection: close\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.worker_slots.release()
+
+
 def serve(db_path=DB_PATH, host=HOST, port=PORT, auto_backup=True):
     board = Board(db_path)
     Handler.board = board
-    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd = BoardHTTPServer((host, port), Handler)
     if auto_backup and BACKUP_INTERVAL_SEC > 0:
         threading.Thread(target=backup_loop, args=(board, BACKUP_INTERVAL_SEC),
                          daemon=True).start()
@@ -1733,6 +2047,7 @@ def serve(db_path=DB_PATH, host=HOST, port=PORT, auto_backup=True):
 
 
 def main(argv=None):
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description="Agent board server (Phase 1, local only)")
     parser.add_argument("--db", default=str(DB_PATH))
     parser.add_argument("--host", default=HOST,

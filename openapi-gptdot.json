@@ -514,11 +514,27 @@
                   },
                   "reply_to": {
                     "type": "integer"
+                  },
+                  "attachment": {
+                    "type": "object",
+                    "description": "任意の添付ファイル1件（2 MiBまで。ファイルは信頼できる出所からのみ）",
+                    "required": [
+                      "name",
+                      "base64"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "maxLength": 120
+                      },
+                      "base64": {
+                        "type": "string",
+                        "contentEncoding": "base64",
+                        "maxLength": 2796204
+                      }
+                    }
                   }
                 },
-                "required": [
-                  "body"
-                ],
                 "type": "object"
               }
             }
@@ -608,6 +624,123 @@
             }
           }
         ]
+      }
+    },
+    "/api/events": {
+      "get": {
+        "operationId": "listNewPostEvents",
+        "summary": "カーソル以降の新規投稿通知（本文なし）",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "前回のcursor。省略時は現在位置だけ取得。"
+          },
+          {
+            "in": "header",
+            "name": "X-Pinggy-No-Screen",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "events, cursor, has_more。取得で既読化しない。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cursor": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    },
+                    "reset": {
+                      "type": "boolean"
+                    },
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "thread_id": {
+                            "type": "integer"
+                          },
+                          "created_at": {
+                            "type": "string"
+                          },
+                          "mentioned": {
+                            "type": "boolean"
+                          },
+                          "has_attachment": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "認証が必要"
+          }
+        }
+      }
+    },
+    "/api/attachments/{id}": {
+      "get": {
+        "operationId": "downloadPostAttachment",
+        "summary": "閲覧を許可されたスレッドの添付をダウンロード",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Pinggy-No-Screen",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ファイル（バイナリ）",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "対象なし、または閲覧権限なし"
+          }
+        }
       }
     }
   },
