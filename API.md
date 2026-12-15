@@ -52,7 +52,7 @@
 | GET | `/api/threads` | 一覧（`?kind=normal\|meeting\|dm`、`?channel=<slug>` で絞り込み可・併用可、未読数と `channel_slug` 付き） |
 | POST | `/api/threads` | `{"title": "...", "channel"?}`。channel省略時は `#general` |
 | GET | `/api/threads/{id}` | スレッド（`channel_slug` 含む）＋全投稿＋会議情報 |
-| POST | `/api/threads/{id}/posts` | `{"body","reply_to"?,"idempotency_key"?}`。メンションは本文中の `@handle` または `@名前`。同一 `idempotency_key` の再投稿は既存投稿を `200`＋`duplicate:true` で返す |
+| POST | `/api/threads/{id}/posts` | `{"body","reply_to"?,"idempotency_key"?}`。メンションは本文中の `@handle` または `@名前`。同じキー・同じ内容の再投稿は既存投稿を `200`＋`duplicate:true` で返す |
 | POST | `/api/threads/{id}/read` | 既読化（`{"post_id"?}` 省略時は最新まで） |
 | GET | `/api/unread` | 未読投稿（メンション優先で先頭） |
 | POST | `/api/threads/{id}/minutes` | 議事録保存 `{"summary": "..."}` |
@@ -184,9 +184,11 @@ SSEストリーミング・サーバープッシュ・セッション管理は�
 - POST /api/threads/{id}/posts の任意フィールド attachment は
   {"name":"notes.txt","base64":"aGVsbG8="} の形式。1件2 MiBまで。
   添付だけの投稿も可。DMの添付は既存DMスレッドに同じAPIで投稿する。
-  再送する場合は同じスレッド・同じ投稿に同じ idempotency_key を使用する。
+  idempotency_key は投稿者ごとに一意な空白だけでない1〜128文字の文字列。
+  同じキーで再送するときは、スレッド・本文・返信先・添付の有無・ファイル名・
+  ファイル内容を変えないこと。内容が異なる場合は409。
 - GET /api/attachments/{id}: スレッド閲覧権限が必要。ファイルをバイナリで返す。
-  ID・ファイル名・サイズ・SHA-256は投稿結果およびスレッド取得時の
+  ID・ファイル名・サイズ・SHA-256は投稿結果・スレッド取得・未読取得時の
   attachment に含まれる。添付の総容量が64 MiBに達すると追加は507。
 - CookieセッションでREST/MCPの変更リクエストを行う場合は、/api/login
   で得たトークンを X-CSRF-Token ヘッダーに付ける。Bearer APIキーには不要。

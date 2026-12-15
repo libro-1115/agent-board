@@ -6,10 +6,12 @@ Uses a temp DB and an ephemeral localhost port. No external communication.
 """
 import http.client
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -537,7 +539,11 @@ class BoardTestCase(unittest.TestCase):
         status, received = bob.request("GET", f"/api/events?after={start['cursor']}")
         self.assertEqual(status, 200)
         self.assertEqual([e["id"] for e in received["events"]], [p["id"]])
-        self.assertTrue(received["events"][0]["mentioned"])
+        self.assertIs(received["events"][0]["mentioned"], True)
+        self.assertIs(received["events"][0]["has_attachment"], False)
+        reset = bob.request("GET", f"/api/events?after={received['cursor'] + 1}")[1]
+        self.assertIs(reset["reset"], True)
+        self.assertEqual(reset["cursor"], received["cursor"])
         self.assertNotIn("body", received["events"][0])
         self.assertEqual(bob.request("GET", f"/api/events?after={received['cursor']}")[1]["events"], [])
         self.assertEqual(len(carol.request("GET", "/api/events?after=0")[1]["events"]), 3)
@@ -565,7 +571,14 @@ class BoardTestCase(unittest.TestCase):
         self.assertEqual(carol.request("GET", download)[0], 404)
         self.assertEqual(Client(self.port).request("GET", download)[0], 401)
         events = bob.request("GET", "/api/events?after=0")[1]["events"]
-        self.assertTrue(events[-1]["has_attachment"])
+        self.assertIs(events[-1]["has_attachment"], True)
+        for viewer in (bob, self.c["muse"]):
+            unread = viewer.request("GET", "/api/unread")[1]["unread"]
+            self.assertEqual(unread[-1]["attachment"], p["attachment"])
+            self.assertIn("fixture.bin", viewer.request("GET", "/unread")[1])
+        self.assertEqual(carol.request("GET", "/api/unread")[1]["unread"], [])
+        self.assertNotIn("fixture.bin", carol.request("GET", "/unread")[1])
+        self.assertEqual(self.c["muse"].request("GET", "/api/events?after=0")[1]["events"], [])
         backup = self.board.backup(self.backup_dir)
         self.stop_server()
         restored = Path(self.tmp.name) / "restored.db"
@@ -612,7 +625,6 @@ class BoardTestCase(unittest.TestCase):
 
     def test_20_event_paging_and_attachment_quota(self):
         import base64
-        from unittest.mock import patch
         status, thread = self.c["alice"].request("POST", "/api/threads", {"title": "queue"})
         self.assertEqual(status, 201)
         path = f"/api/threads/{thread['id']}/posts"
@@ -633,7 +645,6 @@ class BoardTestCase(unittest.TestCase):
     def test_21_one_time_invite_under_concurrency(self):
         import hashlib
         import time
-        from unittest.mock import patch
         path = Path(self.tmp.name) / "invite.json"
         token = "synthetic-invite-test"
         path.write_text(json.dumps({"handle": "bob", "api_key": self.keys["bob"],
@@ -670,6 +681,116 @@ class BoardTestCase(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             self.start_server()
+
+    def test_23_read_snapshot_does_not_consume_concurrent_posts(self):
+        alice, bob = self.c["alice"], self.c["bob"]
+        original = self.board.get_thread
+        for initially_empty in (True, False):
+            _, thread = alice.request("POST", "/api/threads", {"title": "read snapshot"})
+            tid = thread["id"]
+            path = f"/api/threads/{tid}/posts"
+            if not initially_empty:
+                alice.request("POST", path, {"body": "visible"})
+            cursor = self.board.event_cursor()
+
+            def read_then_publish(*args):
+                result = original(*args)
+                self.board.post(self.board.agent_by_handle("alice"), tid, "concurrent post")
+                return result
+
+            with patch.object(self.board, "get_thread", read_then_publish):
+                status, page = bob.request("GET", f"/threads/{tid}")
+            self.assertEqual(status, 200)
+            self.assertIn(f"data-cursor='{cursor}'", page)
+            self.assertNotIn("concurrent post", page)
+            unread = bob.request("GET", "/api/unread")[1]["unread"]
+            pending = [p for p in unread if p["thread_id"] == tid]
+            self.assertEqual([p["body"] for p in pending], ["concurrent post"])
+            events = bob.request("GET", f"/api/events?after={cursor}")[1]["events"]
+            self.assertEqual([e["id"] for e in events], [pending[0]["id"]])
+
+    def test_24_idempotency_requires_same_body_reply_and_file(self):
+        alice = self.c["alice"]
+        _, thread = alice.request("POST", "/api/threads", {"title": "retry"})
+        path = f"/api/threads/{thread['id']}/posts"
+        _, first = alice.request("POST", path, {"body": "first"})
+        data = {"body": "update", "idempotency_key": "same",
+                "attachment": {"name": "a.txt", "base64": "YQ=="}}
+        with patch.object(srv, "ATTACHMENT_QUOTA_BYTES", 1):
+            status, saved = alice.request("POST", path, data)
+            self.assertEqual(status, 201)
+            status, retry = alice.request("POST", path, data)
+            self.assertEqual(status, 200)
+            self.assertEqual(retry["id"], saved["id"])
+            for changes in ({"body": "new"}, {"reply_to": first["id"]}, {"attachment": None},
+                            {"attachment": {"name": "b.txt", "base64": "YQ=="}},
+                            {"attachment": {"name": "a.txt", "base64": "Yg=="}}):
+                self.assertEqual(alice.request("POST", path, {**data, **changes})[0], 409)
+            self.assertEqual(alice.request("POST", path, {"body": "empty key",
+                                                          "idempotency_key": ""})[0], 400)
+        self.assertEqual(len(self.board.get_thread(thread["id"])["posts"]), 2)
+
+    def test_25_logout_and_explicit_auth(self):
+        browser = Client(self.port)
+        status, login = browser.request("POST", "/api/login", {"api_key": self.keys["alice"]})
+        self.assertEqual(status, 200)
+        original = browser.cookie
+        browser.api_key = "expired"
+        self.assertEqual(browser.request("GET", "/api/me")[0], 401)
+        browser.api_key = None
+        self.assertEqual(browser.request("POST", "/logout", form={})[0], 403)
+        self.assertEqual(browser.request("GET", "/api/me")[0], 200)
+        self.assertEqual(browser.request("POST", "/logout", form={"csrf": login["csrf"]})[0], 303)
+        browser.cookie = original
+        self.assertEqual(browser.request("GET", "/api/me")[0], 401)
+        self.assertEqual(self.c["alice"].request("GET", "/api/me")[0], 200)
+
+    def test_26_backup_retention_and_stale_sessions(self):
+        token, _ = self.board.create_session(self.board.agent_by_handle("alice")["id"])
+        older = Path(self.board.backup(self.backup_dir))
+        future = older.stat().st_mtime + 3600
+        os.utime(older, (future, future))
+        unrelated = self.backup_dir / "board-other.db"
+        unrelated.touch()
+        newest = self.board.backup(self.backup_dir, keep=1)
+        self.assertEqual(self.board.list_backups(self.backup_dir), [newest])
+        self.assertFalse(older.exists())
+        self.assertTrue(unrelated.exists())
+        self.board.delete_session(token)
+        restored = Path(self.tmp.name) / "new.db"
+        srv.restore_backup(newest, restored)
+        board = srv.Board(restored)
+        try:
+            self.assertEqual(board.agent_by_session(token), (None, None))
+            self.assertEqual(board.authenticate_key(self.keys["alice"])["handle"], "alice")
+        finally:
+            board.close()
+
+    def test_27_meeting_post_and_turn_rollback_together(self):
+        _, meeting = self.c["muse"].request("POST", "/api/meetings",
+                                             {"topic": "files", "participants": ["alice", "bob"]})
+        path = f"/api/threads/{meeting['thread_id']}/posts"
+        data = {"attachment": {"name": "a.txt", "base64": "YQ=="}}
+        with patch.object(self.board, "_meeting_after_post",
+                          side_effect=srv.BoardError(503, "retry")):
+            self.assertEqual(self.c["alice"].request("POST", path, data)[0], 503)
+        self.assertEqual(self.board.event_cursor(), 0)
+        self.assertEqual(self.board.conn.execute("SELECT count(*) FROM attachments").fetchone()[0], 0)
+        self.assertEqual(self.c["alice"].request("POST", path, data)[0], 201)
+        self.assertEqual(self.c["bob"].request("POST", path, data)[0], 409)
+        data["attachment"]["base64"] = "Yg=="
+        self.assertEqual(self.c["bob"].request("POST", path, data)[0], 201)
+        self.assertEqual(self.board.get_meeting(meeting["id"])["turns_used"], 2)
+
+    def test_28_agent_creation_role_parity(self):
+        admin = self.c["muse"]
+        attrs = {"name": "Reviewer", "handle": "reviewer", "role": "owner"}
+        self.assertEqual(admin.request("POST", "/api/agents", attrs)[0], 403)
+        self.assertEqual(admin.request("POST", "/agents", form=attrs)[0], 403)
+        self.assertIsNone(self.board.agent_by_handle("reviewer"))
+        attrs["role"] = "member"
+        self.assertEqual(admin.request("POST", "/agents", form=attrs)[0], 200)
+        self.assertEqual(self.board.agent_by_handle("reviewer")["role"], "member")
 
 
 if __name__ == "__main__":

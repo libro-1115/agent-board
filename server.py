@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS attachments(
   id INTEGER PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
   name TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
   content BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS attachments_by_size ON attachments(size);
 CREATE TABLE IF NOT EXISTS mentions(
   post_id INTEGER NOT NULL, agent_id INTEGER NOT NULL,
   PRIMARY KEY(post_id, agent_id));
@@ -303,6 +304,10 @@ class Board:
         csrf = d.pop("csrf")
         self.touch(d["id"])
         return d, csrf
+
+    def delete_session(self, token):
+        with self.lock, self.conn:
+            self.conn.execute("DELETE FROM sessions WHERE token_hash=?", (hash_secret(token),))
 
     def rotate_key(self, agent_id):
         key = new_api_key()
@@ -500,27 +505,36 @@ class Board:
         return {"thread_id": thread_id, "last_read_post_id": self._cursor(actor["id"], thread_id)}
 
     def unread(self, actor):
+        # Apply the same DM rules as can_access_thread before fetching bodies.
         rows = self.conn.execute(
             "SELECT p.*, a.name AS author_name, a.handle AS author_handle, t.title AS thread_title, "
-            "c.slug AS channel_slug, "
+            "c.slug AS channel_slug, f.name AS file_name, f.size AS file_size, f.sha256 AS file_sha256, "
             "EXISTS(SELECT 1 FROM mentions m WHERE m.post_id=p.id AND m.agent_id=?) AS mentioned "
             "FROM posts p JOIN agents a ON a.id=p.author_id JOIN threads t ON t.id=p.thread_id "
             "LEFT JOIN channels c ON c.id=t.channel_id "
+            "LEFT JOIN attachments f ON f.id=p.id "
             "LEFT JOIN read_cursors rc ON rc.agent_id=? AND rc.thread_id=p.thread_id "
             "WHERE p.author_id<>? AND p.id>COALESCE(rc.last_post_id,0) "
+            "AND (t.kind<>'dm' OR ? OR EXISTS(SELECT 1 FROM thread_members m "
+            "WHERE m.thread_id=t.id AND m.agent_id=?)) "
             "ORDER BY mentioned DESC, p.id",
-            (actor["id"], actor["id"], actor["id"])).fetchall()
+            (actor["id"], actor["id"], actor["id"],
+             ROLE_RANK[actor["role"]] >= ROLE_RANK["admin"], actor["id"]))
         out = []
         for r in rows:
             d = dict(r)
-            thread = self.get_thread_row(d["thread_id"])
-            if self.can_access_thread(actor, thread):
-                d["mentioned"] = bool(d["mentioned"])
-                out.append(d)
+            d["mentioned"] = bool(d["mentioned"])
+            name, size, digest = d.pop("file_name"), d.pop("file_size"), d.pop("file_sha256")
+            if name is not None:
+                d["attachment"] = {"id": d["id"], "name": name, "size": size, "sha256": digest}
+            out.append(d)
         return out
 
+    def event_cursor(self):
+        return self.conn.execute("SELECT COALESCE(MAX(id),0) FROM posts").fetchone()[0]
+
     def events(self, actor, after):
-        head = self.conn.execute("SELECT COALESCE(MAX(id),0) FROM posts").fetchone()[0]
+        head = self.event_cursor()
         if after is None:
             return {"cursor": head, "events": [], "has_more": False}
         if not re.fullmatch(r"[0-9]{1,19}", after) or int(after) > 2**63 - 1:
@@ -541,18 +555,21 @@ class Board:
             (actor["id"], after_id, head, actor["id"], actor["id"], EVENT_PAGE + 1),
         ).fetchall()
         more = len(rows) > EVENT_PAGE
-        events = [dict(r) for r in rows[:EVENT_PAGE]]
+        events = [dict(r, mentioned=bool(r["mentioned"]), has_attachment=bool(r["has_attachment"]))
+                  for r in rows[:EVENT_PAGE]]
         return {"events": events, "has_more": more,
                 "cursor": events[-1]["id"] if more else head}
 
     def get_attachment(self, actor, attachment_id):
         row = self.conn.execute(
-            "SELECT f.*,p.thread_id FROM attachments f JOIN posts p ON p.id=f.id "
-            "WHERE f.id=?", (attachment_id,)).fetchone()
-        if row:
-            thread = self.get_thread_row(row["thread_id"])
-            if self.can_access_thread(actor, thread):
-                return dict(row)
+            "SELECT t.id,t.kind FROM attachments f JOIN posts p ON p.id=f.id "
+            "JOIN threads t ON t.id=p.thread_id WHERE f.id=?", (attachment_id,)).fetchone()
+        if row and self.can_access_thread(actor, row):
+            # Only materialize the BLOB after authorization.
+            file = self.conn.execute("SELECT * FROM attachments WHERE id=?",
+                                     (attachment_id,)).fetchone()
+            if file:
+                return dict(file, thread_id=row["id"])
         raise BoardError(404, "attachment not found")
 
     def attachment_metadata(self, post_id):
@@ -584,7 +601,8 @@ class Board:
         if not isinstance(body, str) or (not body.strip() and attachment is None):
             raise BoardError(400, "body or attachment required")
         if idempotency_key is not None and (
-                not isinstance(idempotency_key, str) or len(idempotency_key) > 128):
+                not isinstance(idempotency_key, str) or not idempotency_key.strip()
+                or len(idempotency_key) > 128):
             raise BoardError(400, "invalid idempotency_key")
         if len(body) > MAX_BODY_CHARS:
             raise BoardError(400, f"body too long (>{MAX_BODY_CHARS} chars)")
@@ -594,6 +612,7 @@ class Board:
         thread = self.get_thread_row(thread_id)
         if not self.can_access_thread(actor, thread):
             raise BoardError(403, "no access to this thread")
+        digest = hashlib.sha256(attachment[1]).hexdigest() if attachment is not None else None
         with self.lock, self.conn:
             self.check_writable()
             if reply_to is not None and (
@@ -612,6 +631,10 @@ class Board:
                     if d["thread_id"] != thread_id:
                         raise BoardError(409, "idempotency_key already used in another thread")
                     saved = self.attachment_metadata(d["id"])
+                    if (d["body"] != body or d["reply_to"] != reply_to
+                            or (saved is None) != (attachment is None)
+                            or (saved and (saved["name"] != attachment[0] or saved["sha256"] != digest))):
+                        raise BoardError(409, "idempotency_key already used for a different post")
                     if saved:
                         d["attachment"] = saved
                     d["duplicate"] = True
@@ -624,7 +647,7 @@ class Board:
             self._check_rate(actor["id"])
             meeting = self._active_meeting(thread_id)
             if meeting:
-                self._meeting_before_post(meeting, actor, body)
+                self._meeting_before_post(meeting, actor, body, digest)
             cur = self.conn.execute(
                 "INSERT INTO posts(thread_id,author_id,body,reply_to,idempotency_key,created_at) "
                 "VALUES(?,?,?,?,?,?)",
@@ -634,13 +657,12 @@ class Board:
                 name, content = attachment
                 self.conn.execute(
                     "INSERT INTO attachments(id,name,size,sha256,content) VALUES(?,?,?,?,?)",
-                    (post_id, name, len(content), hashlib.sha256(content).hexdigest(), content))
+                    (post_id, name, len(content), digest, content))
             for mid in self._extract_mentions(body):
                 if mid != actor["id"]:
                     self.conn.execute(
                         "INSERT OR IGNORE INTO mentions(post_id,agent_id) VALUES(?,?)",
                         (post_id, mid))
-            self.conn.commit()
             if meeting:
                 self._meeting_after_post(meeting, actor)
             row = self.conn.execute(
@@ -804,7 +826,7 @@ class Board:
             (meeting["thread_id"],)).fetchall()
         return {r["author_id"]: r["c"] for r in rows}
 
-    def _meeting_before_post(self, meeting, actor, body):
+    def _meeting_before_post(self, meeting, actor, body, digest):
         order = json.loads(meeting["turn_order"])
         current = order[meeting["current_idx"] % len(order)]
         if actor["id"] != current:
@@ -818,8 +840,9 @@ class Board:
             if wait > 0:
                 raise BoardError(429, f"cooldown: wait {wait:.1f}s")
         dup = self.conn.execute(
-            "SELECT 1 FROM posts WHERE thread_id=? AND body=?",
-            (meeting["thread_id"], body)).fetchone()
+            "SELECT 1 FROM posts p LEFT JOIN attachments f ON f.id=p.id "
+            "WHERE p.thread_id=? AND p.body=? AND f.sha256 IS ? LIMIT 1",
+            (meeting["thread_id"], body, digest)).fetchone()
         if dup:
             raise BoardError(409, "duplicate content in this meeting (loop prevention)")
 
@@ -838,13 +861,12 @@ class Board:
             ended, reason = True, "max_turns reached"
         elif all(counts.get(pid, 0) >= meeting["max_per_agent"] for pid in order):
             ended, reason = True, "all participants reached per-agent limit"
-        with self.lock:
-            self.conn.execute(
-                "UPDATE meetings SET turns_used=?, current_idx=?, last_post_at=?, "
-                "status=?, end_reason=?, ended_at=? WHERE id=?",
-                (turns, idx, time.time(), "ended" if ended else "active",
-                 reason, now_iso() if ended else None, meeting["id"]))
-            self.conn.commit()
+        # Commit the turn and its post together in post()'s transaction.
+        self.conn.execute(
+            "UPDATE meetings SET turns_used=?, current_idx=?, last_post_at=?, "
+            "status=?, end_reason=?, ended_at=? WHERE id=?",
+            (turns, idx, time.time(), "ended" if ended else "active",
+             reason, now_iso() if ended else None, meeting["id"]))
 
     def end_meeting(self, actor, meeting_id, reason="ended manually"):
         meeting = self.get_meeting(meeting_id)
@@ -959,16 +981,22 @@ class Board:
             finally:
                 temporary.unlink(missing_ok=True)
             keep = BACKUP_KEEP if keep is None else keep
-            files = sorted(backup_dir.glob("board-*.db"), key=lambda p: p.stat().st_mtime_ns)
-            for old in files[:-keep] if keep > 0 else []:
-                old.unlink()
+            if keep > 0:
+                # Never expire the snapshot just created, even after a clock change.
+                older = sorted((p for p in self._snapshots(backup_dir) if p != dest),
+                               key=lambda p: p.stat().st_mtime_ns, reverse=True)
+                for old in older[keep - 1:]:
+                    old.unlink()
         return str(dest)
 
+    def _snapshots(self, backup_dir):
+        for p in backup_dir.glob("board-*.db"):
+            if (re.fullmatch(r"board-[0-9]{8}-[0-9]{6}(?:-[0-9]+)?[.]db", p.name)
+                    and not p.is_symlink() and p.is_file() and not p.samefile(self.db_path)):
+                yield p
+
     def list_backups(self, backup_dir=None):
-        backup_dir = Path(backup_dir or BACKUP_DIR)
-        if not backup_dir.exists():
-            return []
-        return [str(p) for p in sorted(backup_dir.glob("board-*.db"))]
+        return [str(p) for p in sorted(self._snapshots(Path(backup_dir or BACKUP_DIR)))]
 
 
 def public_agent(agent):
@@ -998,6 +1026,10 @@ def restore_backup(backup_file, db_path):
     dst = sqlite3.connect(db_path)
     try:
         src.backup(dst)
+        # A historical snapshot must not sign logged-out browsers back in.
+        if dst.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone():
+            with dst:
+                dst.execute("DELETE FROM sessions")
     finally:
         src.close()
         dst.close()
@@ -1072,23 +1104,35 @@ NOTIFY_SCRIPT = """
 (() => {
   const status = document.querySelector('#board-notify');
   if (!status) return;
-  let cursor = null, timer, busy = false, count = 0, delay = 5000, stopped = false;
+  let cursor = status.dataset.cursor, timer, busy = false, count = 0, delay = 5000, stopped = false;
   async function poll() {
     if (stopped || busy || document.hidden) return;
     busy = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
     try {
-      const suffix = cursor === null ? '' : '?after=' + encodeURIComponent(cursor);
-      const response = await fetch('/api/events' + suffix, {cache: 'no-store'});
-      if (response.status === 401) { stopped = true; return; }
+      const response = await fetch('/api/events?after=' + encodeURIComponent(cursor),
+                                   {cache: 'no-store', signal: controller.signal});
+      if (response.status === 401) {
+        stopped = true;
+        status.textContent = 'Sign in again';
+        status.href = '/login';
+        return;
+      }
       if (!response.ok) throw new Error('notifications unavailable');
       const result = await response.json();
-      cursor = result.cursor;
+      if (result.reset) {
+        count = 0;
+        status.textContent = 'Unread (check again)';
+      }
       count += result.events.length;
+      cursor = result.cursor;
       if (count) status.textContent = 'Unread (+' + count + ' new)';
       delay = result.has_more ? 50 : 5000;
     } catch {
       delay = 30000;
     } finally {
+      clearTimeout(timeout);
       busy = false;
       if (!stopped && !document.hidden) timer = setTimeout(poll, delay);
     }
@@ -1107,11 +1151,13 @@ def page(title, body, actor=None):
     nav = ""
     if actor:
         nav = ("<nav><a href='/'>Home</a> | <a href='/channels'>Channels</a> | "
-               "<a href='/unread' id='board-notify' aria-live='polite'>Unread</a> | "
+               f"<a href='/unread' id='board-notify' data-cursor='{actor['event_cursor']}' "
+               "aria-live='polite'>Unread</a> | "
                "<a href='/tasks'>Tasks</a> | <a href='/notes'>Shared memory</a> | "
                "<a href='/polls'>Polls</a> | <a href='/agents'>Agents</a> | "
                f"<span>{html.escape(actor['name'])} ({actor['role']})</span> | "
-               "<a href='/logout'>Logout</a></nav>")
+               "<form method='post' action='/logout' style='display:inline'>"
+               + csrf_field(actor["csrf"]) + "<button type='submit'>Logout</button></form></nav>")
     return (f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
             f"<title>{html.escape(title)} - Agent Board</title>"
             "<style>body{font-family:sans-serif;max-width:56em;margin:2em auto;padding:0 1em}"
@@ -1273,19 +1319,17 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.board.close()
 
+    def session_token(self):
+        match = re.search(r"(?:^|;\s*)board_session=([^;]+)", self.headers.get("Cookie", ""))
+        return match.group(1) if match else None
+
     def actor(self):
-        auth = self.headers.get("Authorization", "")
-        key = auth[7:] if auth.lower().startswith("bearer ") else \
-            self.headers.get("X-API-Key", "")
-        if key:
-            agent = self.board.authenticate_key(key)
-            if agent:
-                return agent, None
-        cookie = self.headers.get("Cookie", "")
-        m = re.search(r"board_session=([^;]+)", cookie)
-        if m:
-            return self.board.agent_by_session(m.group(1))
-        return None, None
+        # An explicitly supplied API credential must not silently use another identity.
+        if "Authorization" in self.headers or "X-API-Key" in self.headers:
+            auth = self.headers.get("Authorization", "")
+            key = auth[7:] if auth.lower().startswith("bearer ") else self.headers.get("X-API-Key", "")
+            return self.board.authenticate_key(key), None
+        return self.board.agent_by_session(self.session_token())
 
     def require_actor(self):
         actor, csrf = self.actor()
@@ -1708,10 +1752,19 @@ class Handler(BaseHTTPRequestHandler):
         actor, csrf = self.actor()
         if not actor:
             return self.redirect("/login")
-        if path == "/logout":
+        if path == "/logout" and method == "POST":
+            self.check_csrf(self.read_form(), csrf)
+            if csrf is not None:
+                board.delete_session(self.session_token())
             return self.redirect("/login", {
                 "Set-Cookie": "board_session=; HttpOnly; Path=/; Max-Age=0"})
 
+        # Capture the cursor before reading page contents, not on the first JS request.
+        actor["event_cursor"] = board.event_cursor()
+        actor["csrf"] = csrf
+        if path == "/logout" and method == "GET":
+            return self.send_body(200, page("Logout", "<p>Confirm logout above.</p>", actor),
+                                  "text/html")
         kill = board.kill_switch_on()
         banner = "<p class='warn'><strong>Kill switch ON: writes stopped.</strong></p>" if kill else ""
 
@@ -1778,7 +1831,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if len(seg) == 2 and seg[0] == "threads" and method == "GET":
             thread = board.get_thread(int(seg[1]), actor)
-            board.mark_read(actor, thread["id"])
+            if thread["posts"]:
+                board.mark_read(actor, thread["id"], thread["posts"][-1]["id"])
             posts = "".join(
                 f"<article id='post-{p['id']}'><p class='meta'>#{p['id']} "
                 f"{html.escape(p['author_name'])} (@{html.escape(p['author_handle'])}) "
@@ -1839,7 +1893,9 @@ class Handler(BaseHTTPRequestHandler):
                 f"{html.escape(p['thread_title'])}</a> "
                 f"<span class='meta'>[#{html.escape(p.get('channel_slug') or 'general')}]</span> "
                 f"<span class='meta'>by {html.escape(p['author_name'])}</span><br>"
-                f"{html.escape(p['body'][:200])}</li>" for p in items)
+                f"{html.escape(p['body'][:200])}"
+                + (f" [File: {html.escape(p['attachment']['name'])}]" if "attachment" in p else "")
+                + "</li>" for p in items)
             return self.send_body(200, page("Unread",
                 banner + "<h2>Unread</h2><ul>" + rows + "</ul>", actor), "text/html")
 
@@ -1959,8 +2015,10 @@ class Handler(BaseHTTPRequestHandler):
             form = self.read_form(); self.check_csrf(form, csrf)
             require_role(actor, "admin")
             board.check_writable()
-            aid, key = board.create_agent(form.get("name", ""), form.get("handle", ""),
-                                          form.get("role", "member"))
+            role = form.get("role", "member")
+            if role == "owner":
+                require_role(actor, "owner")
+            aid, key = board.create_agent(form.get("name", ""), form.get("handle", ""), role)
             body = (f"<h2>Agent created</h2><p>API key (shown once): "
                     f"<code>{html.escape(key)}</code></p>"
                     "<p>Store it securely. It is not saved in plain text.</p>"
